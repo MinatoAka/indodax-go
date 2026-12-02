@@ -6,7 +6,7 @@
 
 Dirancang khusus untuk kebutuhan bot trading: presisi tinggi, modular, fokus pada eksekusi **Market Order**, serta pemisahan jelas antara endpoint Public & Private.
 
-[![Go Version](https://img.shields.io/badge/Go-1.27.3-00ADD8?logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go)](https://go.dev/)
 [![Go Reference](https://pkg.go.dev/badge/github.com/MinatoAka/indodax-go.svg)](https://pkg.go.dev/github.com/MinatoAka/indodax-go)
 [![Go Tests](https://github.com/MinatoAka/indodax-go/actions/workflows/go.yml/badge.svg)](https://github.com/MinatoAka/indodax-go/actions/workflows/go.yml)
 [![CodeQL](https://github.com/MinatoAka/indodax-go/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/MinatoAka/indodax-go/actions/workflows/github-code-scanning/codeql)
@@ -25,7 +25,8 @@ Dirancang khusus untuk kebutuhan bot trading: presisi tinggi, modular, fokus pad
 
 ## ✨ Fitur Utama
 
-- **Pemisahan Domain Fisik:** Base URL terpisah (`api.indodax.com` untuk private/signed, `indodax.com` untuk public/no-auth) untuk mencegah error routing.
+- **Base URL Sesuai Endpoint:** TAPI v2 (public & private) memakai `api.indodax.com`, sedangkan endpoint legacy `/api/pairs` memakai `indodax.com`.
+- **DoH Default Quad9 + Smart Fallback:** Resolusi DNS default lewat DoH Quad9. Kalau Quad9 gagal, otomatis fallback ke DNS sistem. Endpoint bisa diganti lewat `WithDNS("https://...")`, dan fallback bisa dimatikan lewat `WithDNSFallback(false)`.
 - **Presisi Aset Maksimal:** Saldo aset dikembalikan sebagai string mentah (`AssetRaw`) tanpa konversi float *lossy* di layer SDK, sehingga mencegah error validasi presisi (`-1111`).
 - **Fokus Market Order:** Mendukung penuh spesifikasi TAPI v2 untuk eksekusi instan (`quoteOrderQty` untuk `BUY` dan `quantity` untuk `SELL`).
 - **Signing Otomatis & Deterministik:** Integrasi penuh dengan `hmacgo` untuk HMAC-SHA256 sesuai protokol resmi TAPI v2 (query string untuk GET, form-encoded body untuk POST).
@@ -35,7 +36,7 @@ Dirancang khusus untuk kebutuhan bot trading: presisi tinggi, modular, fokus pad
 ## 🚀 Instalasi
 
 ```bash
-go get [github.com/MinatoAka/indodax-go@main](https://github.com/MinatoAka/indodax-go@main)
+go get github.com/MinatoAka/indodax-go@latest
 ```
 
 ## ⚡ Quick Start
@@ -54,7 +55,7 @@ import (
     "os"
     "time"
 
-    "[github.com/MinatoAka/indodax-go](https://github.com/MinatoAka/indodax-go)"
+    "github.com/MinatoAka/indodax-go"
 )
 
 func main() {
@@ -65,7 +66,7 @@ func main() {
         log.Fatal("Set INDODAX_API_KEY & INDODAX_SECRET_KEY dulu!")
     }
 
-    // Opsi default sudah optimal (retry 3x, rate limit 5 req/s, timeout 15s)
+    // Opsi default sudah optimal (retry 3x, rate limit 5 req/s, timeout 15s, attempt timeout 5s)
     client, err := indodax.New(apiKey, secretKey)
     if err != nil {
         log.Fatalf("Gagal bikin client: %v", err)
@@ -78,7 +79,24 @@ func main() {
 }
 ```
 
-### 2. Ambil Data Live Market Lengkap (Public - No Auth)
+### Opsi Client
+
+| Opsi | Default | Fungsi |
+| :-- | :-- | :-- |
+| `WithRetry(n, wait)` | `3`, `1s` | Jumlah retry & base backoff. |
+| `WithRetryPOST(bool)` | `false` | Retry POST; hati-hati order dobel. |
+| `WithRateLimit(n)` | `5` | Maksimum request per detik. |
+| `WithTimeout(d)` | `15s` | Timeout total (termasuk retry). |
+| `WithAttemptTimeout(d)` | `5s` | Batas tunggu response header per attempt. |
+| `WithUserAgent(ua)` | Chrome | Custom User-Agent. |
+| `WithDNS(url)` | Quad9 | Endpoint DoH; kosong = Quad9. |
+| `WithDNSFallback(bool)` | `true` | Fallback ke DNS sistem kalau DoH gagal. |
+| `WithBaseURLPrivate(url)` | `api.indodax.com` | Base URL TAPI v2. |
+| `WithBaseURLPublic(url)` | `indodax.com` | Base URL endpoint legacy `/api/pairs`. |
+
+> Base URL di-*snapshot* saat `New()`. Kalau butuh mengganti endpoint setelah client dibuat, gunakan `WithBaseURLPrivate`/`WithBaseURLPublic` atau buat client baru.
+
+### 2. Ambil Harga Terakhir (Public - No Auth)
 
 Menggunakan struct `TickerResponse` dengan tipe `json.Number` untuk menjaga presisi angka dari JSON. Gunakan helper method `.Float64()` untuk akses nilai desimal.
 
@@ -165,6 +183,8 @@ if err != nil {
 ```
 
 
+> 💡 **Idempotency:** untuk order yang dikirim langsung lewat `SubmitOrder`, isi `NewClientOrderID` (maks. 36 karakter, alfanumerik + `_` `-`). Ini membantu mencegah order dobel kalau terjadi timeout setelah server menerima order.
+
 ### Ambil Detail Eksekusi Market Order (Private - Signed GET)
 
 > **⚠️ CATATAN KRUSIAL:**
@@ -183,7 +203,7 @@ if err != nil {
 // 2. Ambil detail eksekusi menggunakan FullOrderID
 trades, err := client.TradeHistory(ctx, indodax.TradeHistoryRequest{
     Symbol:  "ethidr",
-    OrderID: buyRes.FullOrderID, // e.g., "ethidr-market-6423"
+    FullOrderID: buyRes.FullOrderID, // e.g., "ethidr-market-6423"
 })
 if err != nil {
     log.Printf("Error trade history: %v", err)
@@ -270,7 +290,7 @@ if err != nil {
 
 | Komponen | Implementasi | Alasan Teknis |
 | :-- | :-- | :-- |
-| **Base URLs** | Global vars di `private.go` & `public.go` | Memudahkan override untuk testing/mock server tanpa refactor besar. |
+| **Base URLs** | Per-client, default dari global var | Bisa di-override lewat `WithBaseURLPrivate` / `WithBaseURLPublic`; aman untuk multi-endpoint dan test paralel. |
 | **Signing Payload** | Sorted Query String `GET` / Form Body `POST` | Sesuai protokol ketat Indodax TAPI v2. Salah satu saja = reject silent. |
 | **Response Parsing** | Strict JSON Unmarshal + LimitReader (2MB) | Mencegah memory exhaustion dari response abnormal/DDoS ringan. |
 | **Error Handling** | Typed `*IndodaxError` + wrapped errors (`%w`) | Mempertahankan stack trace debugging + keputusan logis di bot. |
@@ -295,16 +315,19 @@ go test -v ./...
 SDK ini mengembalikan data mentah dari API dengan presisi tinggi. Berikut adalah struct utama yang akan Anda terima:
 
 ### 1. `OrderResult` (`BUY` & `SELL`)
-Menyimpan detail transaksi. Angka desimal disimpan sebagai `string` untuk mencegah *floating-point loss*.
+Menyimpan detail transaksi. Angka desimal disimpan sebagai `json.Number` untuk mencegah *floating-point loss*.
 
 | Field | Tipe | Deskripsi |
 | :--- | :--- | :--- |
 | `Symbol` | `string` | Trading pair symbol. |
 | `OrderID` | `int64` | Unique identifier for the order. |
+| `ClientOrderID` | `string` | Client-specified order ID (kalau diisi). |
 | `Side` | `string` | Order side (`BUY` or `SELL`). |
 | `Type` | `string` | Order type (`MARKET`). |
-| `OrigQty` | `string` | Original order quantity. |
-| `ExecutedQty` | `string` | Quantity that had already been executed before cancellation. |
+| `Price` | `json.Number` | Harga order (hanya ada untuk `LIMIT`; market bisa kosong). |
+| `OrigQty` | `json.Number` | Original order quantity. |
+| `ExecutedQty` | `json.Number` | Quantity yang sudah tereksekusi. |
+| `CummulativeQuoteQty` | `json.Number` | Total nilai quote yang tereksekusi (mis. IDR), kalau dikirim API. |
 | `FullOrderID` | `string` | System-generated order reference (`ethidr-market-6423`) |
 
 ### 2. `BalanceResult`
@@ -316,13 +339,12 @@ Menyimpan detail transaksi. Angka desimal disimpan sebagai `string` untuk menceg
 
 ### 3. `TickerResponse` (dari `Ticker`)
 
-Data pasar *real-time*. Menggunakan `json.Number` untuk mencegah *error parsing* tipe data.
-> Akses nilainya menggunakan *helper methods*:
-* `.GetLastPrice()`,
-* `.GetHighestBid()`,
-* `.GetLowestAsk()`,
-* `.GetDayHigh()`,
-* `.GetDayLow()`.
+Harga terakhir untuk satu pair. Menggunakan `json.Number` untuk mencegah *error parsing* tipe data.
+
+Akses nilainya langsung dari field:
+* `ticker.Symbol` (`string`)
+* `ticker.Price.String()` — string asli, presisi aman
+* `ticker.Price.Float64()` — konversi ke `float64` kalau perlu kalkulasi
 
 ### 4. `PairInfo`
 
