@@ -2,8 +2,8 @@ package indodax
 
 import (
 	"encoding/json"
-	"time"
 	"fmt"
+	"time"
 
 	"github.com/MinatoAka/myhttp"
 )
@@ -11,9 +11,11 @@ import (
 // Client adalah wrapper utama untuk interaksi Indodax API.
 // Ia memegang kredensial dan transport instance.
 type Client struct {
-	apiKey    string
-	secretKey string
-	http      *myhttp.Client // Reuse myhttp sebagai indirect dependency
+	apiKey         string
+	secretKey      string
+	baseURLPrivate string
+	baseURLPublic  string
+	http           *myhttp.Client // Reuse myhttp sebagai indirect dependency
 }
 
 // Option adalah fungsi modifier untuk konfigurasi Client saat inisialisasi.
@@ -21,13 +23,17 @@ type Option func(*clientConfig)
 
 // clientConfig menyimpan opsi internal sebelum dibangun jadi myhttp.Client.
 type clientConfig struct {
-	retries       int
-	retryWait     time.Duration
-	rateLimit     int
-	timeout       time.Duration
-	userAgent     string
-	dnsURL        string
-	retryPOST     bool
+	retries        int
+	retryWait      time.Duration
+	rateLimit      int
+	timeout        time.Duration
+	attemptTimeout time.Duration
+	userAgent      string
+	dnsURL         string
+	dnsFallback    bool
+	baseURLPrivate string
+	baseURLPublic  string
+	retryPOST      bool
 }
 
 // BalanceResult menyimpan saldo akun.
@@ -39,21 +45,26 @@ type BalanceResult struct {
 
 // SubmitOrderRequest — Payload untuk Market Order.
 type SubmitOrderRequest struct {
-	Symbol        string `json:"symbol"`
-	Side          string `json:"side"`          // BUY atau SELL
-	QuoteOrderQty string `json:"quoteOrderQty,omitempty"` // Wajib untuk BUY (Nominal IDR)
-	Quantity      string `json:"quantity,omitempty"`      // Wajib untuk SELL (Jumlah Aset)
+	Symbol           string `json:"symbol"`
+	Side             string `json:"side"`                       // BUY atau SELL
+	QuoteOrderQty    string `json:"quoteOrderQty,omitempty"`    // Wajib untuk BUY (Nominal IDR)
+	Quantity         string `json:"quantity,omitempty"`         // Wajib untuk SELL (Jumlah Aset)
+	NewClientOrderID string `json:"newClientOrderId,omitempty"` // Optional, untuk idempotency
 }
 
 // OrderResult menyimpan SELURUH output detail order dari Indodax API.
 // Tipe data string digunakan untuk angka agar presisi tidak hilang saat parsing.
 type OrderResult struct {
-	Symbol        string `json:"symbol"`
-	OrderID       int64  `json:"orderId"`
-	ClientOrderID string `json:"clientOrderId,omitempty"`
-	Side          string `json:"side,omitempty"`
-	Type          string `json:"type,omitempty"`
-	FullOrderID   string `json:"fullOrderId,omitempty"`
+	Symbol              string      `json:"symbol"`
+	OrderID             int64       `json:"orderId"`
+	ClientOrderID       string      `json:"clientOrderId,omitempty"`
+	Side                string      `json:"side,omitempty"`
+	Type                string      `json:"type,omitempty"`
+	Price               json.Number `json:"price,omitempty"`
+	OrigQty             json.Number `json:"origQty,omitempty"`
+	ExecutedQty         json.Number `json:"executedQty,omitempty"`
+	CummulativeQuoteQty json.Number `json:"cummulativeQuoteQty,omitempty"`
+	FullOrderID         string      `json:"fullOrderId,omitempty"`
 }
 
 type PairInfo struct {
@@ -69,7 +80,7 @@ type TickerResponse struct {
 // TradeHistoryRequest adalah parameter untuk GET /api/v2/myTrades.
 type TradeHistoryRequest struct {
 	Symbol        string // Mandatory (e.g., btcidr)
-	FullOrderID   string 
+	FullOrderID   string
 	ClientOrderID string // Optional
 	StartTime     int64  // Optional, Unix milliseconds
 	EndTime       int64  // Optional, Unix milliseconds
