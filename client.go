@@ -1,12 +1,13 @@
 package indodax
 
 import (
-	"strconv"
-	"strings"
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MinatoAka/myhttp"
@@ -20,6 +21,15 @@ func WithRetry(retries int, wait time.Duration) Option {
 	}
 }
 
+// WithRetryPOST mengizinkan retry untuk request POST (default: false).
+// HATI-HATI: untuk endpoint order, retry bisa bikin order dobel kalau server
+// sudah menerima request pertama. Pakai NewClientOrderID untuk idempotency.
+func WithRetryPOST(enable bool) Option {
+	return func(c *clientConfig) {
+		c.retryPOST = enable
+	}
+}
+
 // WithRateLimit mengatur rate limit request per detik.
 func WithRateLimit(limit int) Option {
 	return func(c *clientConfig) {
@@ -27,10 +37,18 @@ func WithRateLimit(limit int) Option {
 	}
 }
 
-// WithTimeout mengatur timeout HTTP client.
+// WithTimeout mengatur timeout total HTTP client (termasuk semua retry).
 func WithTimeout(d time.Duration) Option {
 	return func(c *clientConfig) {
 		c.timeout = d
+	}
+}
+
+// WithAttemptTimeout membatasi waktu tunggu response header per attempt.
+// Default: 5 detik. Timeout total tetap diatur WithTimeout.
+func WithAttemptTimeout(d time.Duration) Option {
+	return func(c *clientConfig) {
+		c.attemptTimeout = d
 	}
 }
 
@@ -41,10 +59,41 @@ func WithUserAgent(ua string) Option {
 	}
 }
 
-// Custom DoH
+// WithBaseURLPrivate mengganti base URL TAPI v2.
+// Default: https://api.indodax.com
+func WithBaseURLPrivate(u string) Option {
+	return func(c *clientConfig) {
+		if u != "" {
+			c.baseURLPrivate = u
+		}
+	}
+}
+
+// WithBaseURLPublic mengganti base URL endpoint public legacy (/api/pairs).
+// Default: https://indodax.com
+func WithBaseURLPublic(u string) Option {
+	return func(c *clientConfig) {
+		if u != "" {
+			c.baseURLPublic = u
+		}
+	}
+}
+
+// WithDNS mengatur endpoint DNS-over-HTTPS (DoH).
+// String kosong memakai Quad9, sama seperti default myhttp.
+// Fallback ke resolver sistem aktif by default; lihat WithDNSFallback.
 func WithDNS(dnsURL string) Option {
 	return func(c *clientConfig) {
 		c.dnsURL = dnsURL
+	}
+}
+
+// WithDNSFallback mengizinkan fallback ke resolver sistem kalau DoH gagal.
+// Default: true, supaya request tetap jalan saat Quad9 bermasalah.
+// Set false kalau mau strict DoH-only.
+func WithDNSFallback(enable bool) Option {
+	return func(c *clientConfig) {
+		c.dnsFallback = enable
 	}
 }
 
@@ -52,26 +101,35 @@ func WithDNS(dnsURL string) Option {
 // Jika apiKey/secretKey kosong, method Private akan gagal runtime (expected behavior).
 func New(apiKey, secretKey string, opts ...Option) (*Client, error) {
 	cfg := &clientConfig{
-		retries:   3,
-		retryWait: 1 * time.Second,
-		rateLimit: 5,
-		timeout:   15 * time.Second,
-		userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-		dnsURL: "",
-		retryPOST: false,
+		retries:        3,
+		retryWait:      1 * time.Second,
+		rateLimit:      5,
+		timeout:        15 * time.Second,
+		attemptTimeout: 5 * time.Second,
+		userAgent:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+		dnsURL:         "",
+		dnsFallback:    true,
+		baseURLPrivate: BaseURLPrivate,
+		baseURLPublic:  BaseURLPublic,
+		retryPOST:      false,
 	}
 
 	for _, opt := range opts {
 		opt(cfg)
 	}
 
+	cfg.baseURLPrivate = strings.TrimRight(cfg.baseURLPrivate, "/")
+	cfg.baseURLPublic = strings.TrimRight(cfg.baseURLPublic, "/")
+
 	// Bangun myhttp.Client dengan opsi yang disamakan
 	myOpts := []myhttp.Option{
 		myhttp.WithRetry(cfg.retries, cfg.retryWait),
 		myhttp.WithRateLimit(cfg.rateLimit),
 		myhttp.WithTimeout(cfg.timeout),
+		myhttp.WithAttemptTimeout(cfg.attemptTimeout),
 		myhttp.WithUserAgent(cfg.userAgent),
 		myhttp.WithDNS(cfg.dnsURL),
+		myhttp.WithDNSFallback(cfg.dnsFallback),
 		myhttp.WithRetryPOST(cfg.retryPOST),
 	}
 
@@ -82,9 +140,11 @@ func New(apiKey, secretKey string, opts ...Option) (*Client, error) {
 	}
 
 	return &Client{
-		apiKey:    apiKey,
-		secretKey: secretKey,
-		http:      httpClient,
+		apiKey:         apiKey,
+		secretKey:      secretKey,
+		baseURLPrivate: cfg.baseURLPrivate,
+		baseURLPublic:  cfg.baseURLPublic,
+		http:           httpClient,
 	}, nil
 }
 
@@ -100,39 +160,52 @@ func (c *Client) doRequest(ctx context.Context, req *http.Request) ([]byte, erro
 	defer resp.Body.Close()
 
 	// Batas 2MB untuk mencegah memory exhaustion (DDoS protection)
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	const maxBody = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return nil, fmt.Errorf("read body error: %w", err)
 	}
+	if len(body) > maxBody {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBody)
+	}
 
-	if resp.StatusCode != http.StatusOK {
-		// PERBAIKAN: Cek apakah response HTTP 4xx/5xx ini berisi JSON IndodaxError.
-		// Jika iya, kembalikan *IndodaxError agar bot bisa melakukan type assertion.
-		if apiErr := checkAPIError(body); apiErr != nil {
-			return nil, apiErr
-		}
-		
+	// Indodax bisa mengirim JSON error dengan status 200 maupun 4xx/5xx.
+	// Cek di sini supaya semua endpoint (public & private) konsisten.
+	if apiErr := checkAPIError(body); apiErr != nil {
+		return nil, apiErr
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Fallback jika server Indodax down atau membalas HTML/teks biasa (bukan JSON error)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	return body, nil
 }
+
 // --- HELPER MARKET ORDER (Mencegah salah parameter Buy vs Sell) ---
 // PlaceMarketBuy melakukan pembelian instan menggunakan nominal IDR (quoteOrderQty).
 func (c *Client) PlaceMarketBuy(ctx context.Context, pair string, idrAmount float64) (OrderResult, error) {
+	if math.IsNaN(idrAmount) || math.IsInf(idrAmount, 0) || idrAmount <= 0 {
+		return OrderResult{}, fmt.Errorf("idrAmount must be a positive number")
+	}
 	return c.SubmitOrder(ctx, SubmitOrderRequest{
-		Symbol:        strings.ToUpper(pair),
+		Symbol:        strings.ToUpper(strings.TrimSpace(pair)),
 		Side:          "BUY",
-		QuoteOrderQty: strconv.FormatFloat(idrAmount, 'f', 2, 64),
+		QuoteOrderQty: strconv.FormatFloat(math.Round(idrAmount), 'f', 0, 64),
 	})
 }
 
 // PlaceMarketSell melakukan penjualan instan menggunakan jumlah koin (quantity).
 func (c *Client) PlaceMarketSell(ctx context.Context, pair string, coinAmountRaw string) (OrderResult, error) {
 	return c.SubmitOrder(ctx, SubmitOrderRequest{
-		Symbol:   strings.ToUpper(pair),
+		Symbol:   strings.ToUpper(strings.TrimSpace(pair)),
 		Side:     "SELL",
-		Quantity: coinAmountRaw,
+		Quantity: strings.TrimSpace(coinAmountRaw),
 	})
+}
+
+// CloseIdleConnections menutup semua koneksi idle milik client.
+func (c *Client) CloseIdleConnections() {
+	c.http.CloseIdleConnections()
 }
