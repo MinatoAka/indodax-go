@@ -9,7 +9,8 @@ import (
 	"strings"
 )
 
-// BaseURLPublic adalah domain untuk endpoint tanpa auth (/api/*).
+// BaseURLPublic adalah base URL endpoint public legacy (/api/pairs).
+// Nilainya dipakai sebagai default saat Client dibuat.
 var BaseURLPublic = "https://indodax.com"
 
 // Ticker mengambil data harga pasar lengkap untuk pair tertentu.
@@ -18,14 +19,14 @@ func (c *Client) Ticker(ctx context.Context, pair string) (TickerResponse, error
 		return TickerResponse{}, fmt.Errorf("pair cannot be empty")
 	}
 
-	endpoint := BaseURLPrivate + "/api/v2/ticker/price?symbol=" + url.QueryEscape(strings.ToUpper(pair))
+	endpoint := c.baseURLPrivate + "/api/v2/ticker/price?symbol=" + url.QueryEscape(strings.ToUpper(pair))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return TickerResponse{}, fmt.Errorf("build ticker request: %w", err)
 	}
 
-	body, err := c.doRequest(ctx, req) 
+	body, err := c.doRequest(ctx, req)
 	if err != nil {
 		return TickerResponse{}, fmt.Errorf("ticker fetch failed: %w", err)
 	}
@@ -40,7 +41,7 @@ func (c *Client) Ticker(ctx context.Context, pair string) (TickerResponse, error
 
 // Pairs mengambil daftar semua pair beserta aturan minimum quantity.
 func (c *Client) Pairs(ctx context.Context) ([]PairInfo, error) {
-	endpoint := BaseURLPublic + "/api/pairs"
+	endpoint := c.baseURLPublic + "/api/pairs"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -67,7 +68,7 @@ func (c *Client) Pairs(ctx context.Context) ([]PairInfo, error) {
 	for _, p := range arr {
 		minQty, errConv := p.MinQty.Float64()
 		if errConv != nil || minQty <= 0 {
-			continue 
+			continue
 		}
 		results = append(results, PairInfo{
 			ID:     strings.ToUpper(p.ID),
